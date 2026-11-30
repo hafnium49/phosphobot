@@ -5,8 +5,8 @@
 # sha256 of everything after that line to the sha256 of the source file.
 #
 #   source   tools/servo_compensation.py of https://github.com/hafnium49/so101-nmpc-control
-#   commit   cfaa8cc3fa5909df0248a03f85175d43df66f6c4
-#   sha256   c90036bd1087b6977a4e0f23c7aad64e7489fbbc84703a37a25cf97abf940ec5
+#   commit   da6f68f73a167aa661843440a6d70b77e38649b4
+#   sha256   ef26051cdc345856e15a31965a7d9562cb0c86a280f38926a54faab4a75b5464
 #
 # To update: replace everything below the line with the new source file, and change the commit
 # and sha256 here and the pin of the test.
@@ -64,6 +64,10 @@ REST_TICKS_S = 1.0                     # below this commanded speed the joint is
 INTERVALS = 5                          # the speed is the step over the median of this many last intervals between requests
 REST_AFTER_S = 0.05                    # a read this long after the last command finds the stream stopped (bench driver)
 LEAD_SLEW_TICKS = 4.0                  # the lead (lag x speed) moves toward its value by at most this much a request
+#                                        (at REFERENCE_RATE_HZ; at a faster rate in proportion to the interval: version 7)
+REFERENCE_RATE_HZ = 15.0               # the request rate of the bench, where the model and version 5 were validated
+SPEED_WINDOW_S = 1.0 / REFERENCE_RATE_HZ   # the speed is taken over the steps of about this long (one step at 15 Hz)
+HISTORY = 8                            # requests kept for the speed
 
 
 class Compensator:
@@ -279,7 +283,16 @@ class Stream:
     Version 5 (2026-11-25): (1) the lead, lag x speed, moves toward its value by at most LEAD_SLEW_TICKS a request: a
     jump of the commanded speed no longer becomes a jump of the command (the elbow rang for two seconds in block 23).
     (2) On a final request, a joint whose previous command already lay past that request (its lead was larger than
-    the last step) gets no friction side: it runs on and comes to rest from either side."""
+    the last step) gets no friction side: it runs on and comes to rest from either side.
+
+    Version 7 (2026-11-30): the rate of the requests no longer changes what the compensation does. Callers now stream
+    40 requests a second (the arm shook at the write rate at 11-15). Version 5 took the speed from ONE step and let the
+    lead move 4 ticks a REQUEST: at 40 Hz each step is a third as large, its rounding and the bends of a joint path
+    weigh three times as much, and 4 ticks a request is 160 ticks a second -- on the rig the commands then jolted 2 to 5
+    times as much as the requests (results/claude_draw_2026-11-30, air3_*). Now (1) the speed is the step over the last
+    m requests, m the number of usual intervals in SPEED_WINDOW_S (1/15 s: one step at 15 Hz, three at 40 Hz), and
+    (2) the lead moves by at most LEAD_SLEW_TICKS x (usual interval x REFERENCE_RATE_HZ) a request, never more than
+    LEAD_SLEW_TICKS. At 15 requests a second and slower both are version 5's exactly."""
 
     def __init__(self, comp: Compensator, terms: Sequence[str] = TERMS):
         self.comp, self.terms = comp, tuple(terms)
@@ -291,21 +304,28 @@ class Stream:
         self._dir = np.zeros(5)
         self._intervals: list[float] = []
         self._lead = np.zeros(5)         # the lead in the last command, ticks (lag x speed, rate-limited)
+        self._hist: list[np.ndarray] = []   # the last requests since a break (version 7: the speed spans several)
         self.pending = False             # True while the last command carries a speed term that rest() must take back
 
     def step(self, q_rad: Sequence[float], t: float, final: bool = False) -> list[float]:
         q = np.asarray(q_rad, float)
         v = np.zeros(5)
+        slew = LEAD_SLEW_TICKS
         if self._q is not None:
             gap = float(t) - self._t
             if gap <= MAX_DT_S:
                 self._intervals = (self._intervals + [max(MIN_DT_S, gap)])[-INTERVALS:]
+            else:
+                self._hist = self._hist[-1:]                    # a break: the speed spans the last step only
             dt = float(np.median(self._intervals)) if self._intervals else MAX_DT_S
-            v = self.comp._s * K * (q[:5] - self._q[:5]) / dt
+            m = min(max(1, int(round(SPEED_WINDOW_S / dt))), len(self._hist))
+            v = self.comp._s * K * (q[:5] - self._hist[-m][:5]) / (m * dt)
+            slew = LEAD_SLEW_TICKS * min(1.0, dt * REFERENCE_RATE_HZ)
         moving = np.abs(v) >= REST_TICKS_S
         self._dir = np.where(moving, np.tanh(v / V0), self._dir)
         step_ticks = self.comp._s * K * (q[:5] - self._q[:5]) if self._q is not None else np.zeros(5)
         self._q, self._t = q, float(t)
+        self._hist = (self._hist + [q])[-HISTORY:]
         lag = self.comp._lag
         if final:                                               # the move ends on this request: no lead past it
             past = (self._lead - step_ticks) * np.sign(self._lead) > 0     # the previous command lay past this request
@@ -315,7 +335,7 @@ class Stream:
             self._lead = np.zeros(5)
         else:
             want = np.where(moving, lag * v, 0.0)
-            self._lead = self._lead + np.clip(want - self._lead, -LEAD_SLEW_TICKS, LEAD_SLEW_TICKS)
+            self._lead = self._lead + np.clip(want - self._lead, -slew, slew)
             v = np.where(lag > 0, self._lead / np.where(lag > 0, lag, 1.0), 0.0)     # the speed that gives this lead
         self.pending = bool(np.any(np.abs(self._lead) > 1e-9)) and "lag" in self.terms
         return self.comp.command(q_rad, v, self._dir, self.terms)

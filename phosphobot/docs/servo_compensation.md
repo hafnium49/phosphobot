@@ -104,6 +104,26 @@ after measurements on the arm, and neither changes the request or the config for
   the side it moved on was wrong half of the time. It keeps no side until it moves again.
   A joint that arrives from the side it moved on keeps that side, as before.
 
+### Runtime version 7 (2026-11-30): the request rate no longer changes it
+
+The callers of the SO-101 tools now stream 40 requests a second: at 11-15 the arm shook at
+the write rate on every move (each request is a step of the target, and the servos at P 48
+snap to it). Version 5 took a joint's speed from one step and let the lead move 4 ticks a
+request. At 40 Hz a step is a third as large, so its unevenness (the bends of a joint path,
+rounding) weighs three times as much, and 4 ticks a request is 160 ticks a second: on the
+right arm the commands then jolted 2 to 5 times as much as the requests underneath. Now:
+
+- **The speed is the step over about 1/15 s of requests** (`SPEED_WINDOW_S`): one step at
+  15 Hz, three at 40 Hz; still over the usual interval, so the send times' jitter does not
+  enter, and over the last step alone after a break.
+- **The lead's step scales with the interval**: at most `LEAD_SLEW_TICKS` x (usual
+  interval x 15), never more than `LEAD_SLEW_TICKS`: 60 ticks a second at any rate.
+
+At 15 requests a second and slower both are version 5's, request by request. Offline, on
+the 40 Hz requests recorded on the arm, the jolt the compensation adds to the commands
+halves. The stream keeps its last requests (`_hist`), which the server saves and restores
+with the rest of its state around a refused request.
+
 A caller that knows the last point of its move should name it. The rest timer (below)
 is the fallback for a stream that just stops, and it leaves a short overshoot: until it
 fires, the servo follows a command that leads past the request (measured 2026-11-24 on
