@@ -14,7 +14,7 @@ import phosphobot
 from phosphobot.hardware import SO100Hardware
 
 RUNTIME = Path(phosphobot.__file__).parent / "hardware" / "servo_compensation.py"
-SOURCE_SHA256 = "ef26051cdc345856e15a31965a7d9562cb0c86a280f38926a54faab4a75b5464"
+SOURCE_SHA256 = "6dfa708126a69ed8b989e2044e93d8048fdc3345d175ca1521333d0879ba723c"
 CONFIG = Path(__file__).parent / "so101_compensation_v1.json"
 CONFIG_SHA256 = "5dc6de5463deafc9564682f294c08b5405eb1dd3771484327a51073d2f0a0b57"
 # Version 2 of the config: version 1 with the friction values of two left-arm joints
@@ -32,7 +32,7 @@ def test_the_body_of_the_copy_is_the_source_file():
     # The header is comments only, and names what the body is a copy of
     assert all(line.startswith(b"#") for line in header.splitlines())
     assert SOURCE_SHA256.encode() in header
-    assert b"da6f68f73a167aa661843440a6d70b77e38649b4" in header
+    assert b"e237f0796bc081bbcb897baa3108d8e6906679a0" in header
 
 
 def test_the_fixture_config_is_the_real_one():

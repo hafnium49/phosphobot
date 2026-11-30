@@ -124,6 +124,25 @@ the 40 Hz requests recorded on the arm, the jolt the compensation adds to the co
 halves. The stream keeps its last requests (`_hist`), which the server saves and restores
 with the rest of its state around a refused request.
 
+### Runtime version 8 (2026-11-30): a joint that reverses is not kicked
+
+At a turn of the requested path a joint reverses: its lead changes sign and its friction
+side flips. In version 7 that moved the command of the right elbow and wrist flex by 12-13
+ticks within 0.1 s at every corner of a W drawn in the air, and the pen's height dipped
+about 2 mm after each. The config file may now carry a `slew` block:
+
+```json
+"slew": {"lead_ticks_s": 20.0, "friction_flip_s": 0.4}
+```
+
+- `lead_ticks_s`: the lead's fastest change, more than 0 and at most 60 (the default).
+- `friction_flip_s`: the time the friction side takes for a whole flip, 0 (the default: at
+  once) to 2 seconds.
+
+A config can slow these corrections and cannot speed them; anything else in `slew` is
+refused when the file is loaded. Without the block this is version 7. The stream keeps
+the side it is moving to (`_dir_want`), saved and restored with the rest of its state.
+
 A caller that knows the last point of its move should name it. The rest timer (below)
 is the fallback for a stream that just stops, and it leaves a short overshoot: until it
 fires, the servo follows a command that leads past the request (measured 2026-11-24 on
