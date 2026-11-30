@@ -5,8 +5,8 @@
 # sha256 of everything after that line to the sha256 of the source file.
 #
 #   source   tools/servo_compensation.py of https://github.com/hafnium49/so101-nmpc-control
-#   commit   da6f68f73a167aa661843440a6d70b77e38649b4
-#   sha256   ef26051cdc345856e15a31965a7d9562cb0c86a280f38926a54faab4a75b5464
+#   commit   e237f0796bc081bbcb897baa3108d8e6906679a0
+#   sha256   6dfa708126a69ed8b989e2044e93d8048fdc3345d175ca1521333d0879ba723c
 #
 # To update: replace everything below the line with the new source file, and change the commit
 # and sha256 here and the pin of the test.
@@ -68,11 +68,14 @@ LEAD_SLEW_TICKS = 4.0                  # the lead (lag x speed) moves toward its
 REFERENCE_RATE_HZ = 15.0               # the request rate of the bench, where the model and version 5 were validated
 SPEED_WINDOW_S = 1.0 / REFERENCE_RATE_HZ   # the speed is taken over the steps of about this long (one step at 15 Hz)
 HISTORY = 8                            # requests kept for the speed
+LEAD_SLEW_TICKS_S = LEAD_SLEW_TICKS * REFERENCE_RATE_HZ   # 60 ticks/s: the lead's fastest change (a config may give less)
+FRICTION_FLIP_S_MAX = 2.0              # a config's friction_flip_s lies in 0 .. this (0: the side flips at once, as before)
 
 
 class Compensator:
     def __init__(self, params: dict[str, dict], signs: Sequence[float], offsets: Sequence[float],
-                 gravity: Callable[[Sequence[float]], np.ndarray], max_ticks: float = MAX_TICKS):
+                 gravity: Callable[[Sequence[float]], np.ndarray], max_ticks: float = MAX_TICKS,
+                 lead_slew_ticks_s: float = LEAD_SLEW_TICKS_S, friction_flip_s: float = 0.0):
         """params: per joint name {"kp" N m/rad, "lag_s", "psi0" ticks, "psic" ticks/(N m), "bias_ticks"}."""
         self.params = {n: {k: float(v) for k, v in params[n].items()} for n in JOINTS}
         self.signs, self.offsets = [float(v) for v in signs], [float(v) for v in offsets]
@@ -80,6 +83,11 @@ class Compensator:
         if isinstance(max_ticks, bool) or not isinstance(max_ticks, (int, float)) or not 0 < max_ticks <= MAX_TICKS:
             raise ValueError(f"max_ticks must be a number in (0, {MAX_TICKS}], got {max_ticks!r}")
         self.gravity, self.max_ticks = gravity, float(max_ticks)
+        # version 8: how gently the speed-dependent corrections change (a caller or a file may slow them, never speed them)
+        for name, v, lo, hi in (("lead_slew_ticks_s", lead_slew_ticks_s, 0.0, LEAD_SLEW_TICKS_S), ("friction_flip_s", friction_flip_s, -1e-12, FRICTION_FLIP_S_MAX)):
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not lo < v <= hi:
+                raise ValueError(f"{name} must be a number in ({max(lo, 0.0)}, {hi}]" + (" or 0" if name == "friction_flip_s" else "") + f", got {v!r}")
+        self.lead_slew_ticks_s, self.friction_flip_s = float(lead_slew_ticks_s), max(0.0, float(friction_flip_s))
         col = lambda k: np.array([self.params[n][k] for n in JOINTS])
         self._kp, self._lag, self._psi0, self._psic, self._bias = col("kp"), col("lag_s"), col("psi0"), col("psic"), col("bias_ticks")
         self._s = np.array(self.signs[:5])
@@ -116,7 +124,11 @@ class Compensator:
         a = cfg["arms"][serial]
         if a.get("validation_passed") is not True:
             raise ValueError(f"{path}: the model's validation did not pass for arm {serial}; it is not used")
-        return cls(a["params"], a["signs"], a["offsets"], GravityChain(cfg["chain"]), cfg.get("max_ticks", MAX_TICKS))
+        slew = cfg.get("slew") or {}
+        if not isinstance(slew, dict) or set(slew) - {"lead_ticks_s", "friction_flip_s", "note"}:
+            raise ValueError(f"{path}: 'slew' takes lead_ticks_s and friction_flip_s, got {slew!r}")
+        return cls(a["params"], a["signs"], a["offsets"], GravityChain(cfg["chain"]), cfg.get("max_ticks", MAX_TICKS),
+                   lead_slew_ticks_s=slew.get("lead_ticks_s", LEAD_SLEW_TICKS_S), friction_flip_s=slew.get("friction_flip_s", 0.0))
 
     def error_ticks(self, q_rad: Sequence[float], v_ticks_s, direction, terms: Sequence[str] = TERMS) -> np.ndarray:
         """The model's predicted achieved - commanded for the five arm joints at request q (rad, six values),
@@ -292,7 +304,15 @@ class Stream:
     times as much as the requests (results/claude_draw_2026-11-30, air3_*). Now (1) the speed is the step over the last
     m requests, m the number of usual intervals in SPEED_WINDOW_S (1/15 s: one step at 15 Hz, three at 40 Hz), and
     (2) the lead moves by at most LEAD_SLEW_TICKS x (usual interval x REFERENCE_RATE_HZ) a request, never more than
-    LEAD_SLEW_TICKS. At 15 requests a second and slower both are version 5's exactly."""
+    LEAD_SLEW_TICKS. At 15 requests a second and slower both are version 5's exactly.
+
+    Version 8 (2026-11-30): a joint that reverses is no longer kicked. At a turn of the path the lead changes sign and
+    the friction side flips; in version 7 that moved the command of the right elbow and wrist flex by 12-13 ticks
+    within 0.1 s at every corner of a drawn W, the pen's height dipped about 2 mm after each, and the cat drawn with
+    the compensation came out in 18 pieces of ink against 11 without (2026-11-26, read 2026-11-30). A compensator may
+    now carry (from its config's "slew") lead_slew_ticks_s, the lead's fastest change (at most 60 ticks/s, the default),
+    and friction_flip_s, the time the friction side takes for a whole flip (0, the default: at once). Without them
+    this is version 7."""
 
     def __init__(self, comp: Compensator, terms: Sequence[str] = TERMS):
         self.comp, self.terms = comp, tuple(terms)
@@ -305,12 +325,14 @@ class Stream:
         self._intervals: list[float] = []
         self._lead = np.zeros(5)         # the lead in the last command, ticks (lag x speed, rate-limited)
         self._hist: list[np.ndarray] = []   # the last requests since a break (version 7: the speed spans several)
+        self._dir_want = np.zeros(5)     # the side the friction term is moving to (version 8: _dir follows it gently)
         self.pending = False             # True while the last command carries a speed term that rest() must take back
 
     def step(self, q_rad: Sequence[float], t: float, final: bool = False) -> list[float]:
         q = np.asarray(q_rad, float)
         v = np.zeros(5)
         slew = LEAD_SLEW_TICKS
+        dir_step = np.inf
         if self._q is not None:
             gap = float(t) - self._t
             if gap <= MAX_DT_S:
@@ -320,9 +342,12 @@ class Stream:
             dt = float(np.median(self._intervals)) if self._intervals else MAX_DT_S
             m = min(max(1, int(round(SPEED_WINDOW_S / dt))), len(self._hist))
             v = self.comp._s * K * (q[:5] - self._hist[-m][:5]) / (m * dt)
-            slew = LEAD_SLEW_TICKS * min(1.0, dt * REFERENCE_RATE_HZ)
+            slew = min(LEAD_SLEW_TICKS, self.comp.lead_slew_ticks_s * dt)
+            if self.comp.friction_flip_s > 0:
+                dir_step = 2.0 * dt / self.comp.friction_flip_s
         moving = np.abs(v) >= REST_TICKS_S
-        self._dir = np.where(moving, np.tanh(v / V0), self._dir)
+        self._dir_want = np.where(moving, np.tanh(v / V0), self._dir_want)
+        self._dir = self._dir + np.clip(self._dir_want - self._dir, -dir_step, dir_step)
         step_ticks = self.comp._s * K * (q[:5] - self._q[:5]) if self._q is not None else np.zeros(5)
         self._q, self._t = q, float(t)
         self._hist = (self._hist + [q])[-HISTORY:]
@@ -330,6 +355,7 @@ class Stream:
         if final:                                               # the move ends on this request: no lead past it
             past = (self._lead - step_ticks) * np.sign(self._lead) > 0     # the previous command lay past this request
             self._dir = np.where(past, 0.0, self._dir)
+            self._dir_want = np.where(past, 0.0, self._dir_want)
             v = np.zeros(5)
             moving = np.zeros(5, bool)
             self._lead = np.zeros(5)
@@ -348,6 +374,7 @@ class Stream:
             return None
         self.pending = False
         self._dir = np.zeros(5)
+        self._dir_want = np.zeros(5)
         self._lead = np.zeros(5)
         return self.comp.command(list(self._q), np.zeros(5), self._dir, self.terms)
 
