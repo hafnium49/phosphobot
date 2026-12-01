@@ -167,6 +167,26 @@ query key (`?Compensate=full`, `?compensated=full`): FastAPI ignores unknown que
 keys, and such a request is an ordinary uncompensated write answered 200 without
 `compensation`.
 
+### Runtime version 9 (2026-12-01): the friction side at drawing speed
+
+The friction side was `tanh(v / 20 ticks/s)`, the speed scale of the bench fit (paths at
+about 200 ticks/s). While a picture is drawn the joints move at 7 to 45 ticks/s, where that
+gives a third to nine tenths of the friction term, although a servo's dead band is as wide
+at 7 ticks/s as at 70. Measured in the air on the right arm, the base and the shoulder lift
+were corrected by half and the pen's height changed 3 mm at every turn of the path, with
+the compensation as without. An arm of the config file may now carry:
+
+```json
+"friction_v0_ticks_s": 3.0
+```
+
+- 1 to 20 ticks/s; the default, 20, is version 8 exactly. A config can sharpen the friction
+  side and cannot soften it; anything outside the range is refused when the file is loaded.
+- It belongs with lag and friction values fitted at that speed. Config version 4 carries
+  them for the right arm (per joint a dead band of 3.5 to 5.75 ticks and 20 to 45 ms of
+  lag, from in-air runs at 40 requests a second); the left arm is version 2's.
+- The stream's state is unchanged (nothing new to save and restore).
+
 ## Refusals
 
 A request that asks for compensation and cannot have it is refused and nothing is

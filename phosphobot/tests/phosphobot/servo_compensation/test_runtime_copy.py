@@ -14,13 +14,17 @@ import phosphobot
 from phosphobot.hardware import SO100Hardware
 
 RUNTIME = Path(phosphobot.__file__).parent / "hardware" / "servo_compensation.py"
-SOURCE_SHA256 = "6dfa708126a69ed8b989e2044e93d8048fdc3345d175ca1521333d0879ba723c"
+SOURCE_SHA256 = "2e102b3a5b028411c3e3d990c042579e1e5df0c02b2a25d43892142d5e978ea6"
 CONFIG = Path(__file__).parent / "so101_compensation_v1.json"
 CONFIG_SHA256 = "5dc6de5463deafc9564682f294c08b5405eb1dd3771484327a51073d2f0a0b57"
 # Version 2 of the config: version 1 with the friction values of two left-arm joints
 # changed, and three more top-level keys (derived_from, changes, changes_note)
 CONFIG_V2 = Path(__file__).parent / "so101_compensation_v2.json"
 CONFIG_V2_SHA256 = "356e00872d304c5780b31cf4713a2aa3202b4c151a34ca20eac59b6b9a28d69b"
+# Version 4 of the config (2026-12-01): version 2 with the right arm's lag and friction refitted
+# at drawing speed, that arm's friction_v0_ticks_s (runtime version 9), and a "refit" block
+CONFIG_V4 = Path(__file__).parent / "so101_compensation_v4.json"
+CONFIG_V4_SHA256 = "d3942741ffc414bad3d8c355398c7967ec07c0cfddcf38f9d4c75d60f4b86561"
 END_OF_HEADER = b"# ----- END OF HEADER -----\n"
 
 
@@ -32,12 +36,13 @@ def test_the_body_of_the_copy_is_the_source_file():
     # The header is comments only, and names what the body is a copy of
     assert all(line.startswith(b"#") for line in header.splitlines())
     assert SOURCE_SHA256.encode() in header
-    assert b"e237f0796bc081bbcb897baa3108d8e6906679a0" in header
+    assert b"983bf8a37622a9705abe1602e08f4745bfee1d0b" in header
 
 
 def test_the_fixture_config_is_the_real_one():
     assert hashlib.sha256(CONFIG.read_bytes()).hexdigest() == CONFIG_SHA256
     assert hashlib.sha256(CONFIG_V2.read_bytes()).hexdigest() == CONFIG_V2_SHA256
+    assert hashlib.sha256(CONFIG_V4.read_bytes()).hexdigest() == CONFIG_V4_SHA256
 
 
 def test_the_copy_needs_numpy_and_the_standard_library_only():
@@ -98,3 +103,33 @@ def test_the_server_loads_version_2_of_the_config_as_it_loads_version_1(
 
     first = sc.Compensator.from_config(CONFIG, LEFT_SERIAL).command(Q, np.zeros(5), np.zeros(5))
     assert goal(arms[0]) == units(arms[0], first)
+
+
+def test_version_4_of_the_config_sharpens_the_right_arms_friction_side_only():
+    """Runtime version 9: an arm may carry friction_v0_ticks_s; without it the fit's 20."""
+    from phosphobot.hardware import servo_compensation as sc
+
+    from .conftest import LEFT_SERIAL, RIGHT_SERIAL
+
+    right = sc.Compensator.from_config(CONFIG_V4, RIGHT_SERIAL)
+    left = sc.Compensator.from_config(CONFIG_V4, LEFT_SERIAL)
+    assert right.friction_v0 == 3.0 and left.friction_v0 == sc.V0 == 20.0
+    assert sc.Compensator.from_config(CONFIG_V2, RIGHT_SERIAL).friction_v0 == 20.0
+    # the left arm is version 2's; the right arm's dead bands are 3.5 to 5.75 ticks
+    import json
+
+    v2, v4 = json.loads(CONFIG_V2.read_text()), json.loads(CONFIG_V4.read_text())
+    assert v4["arms"][LEFT_SERIAL] == v2["arms"][LEFT_SERIAL]
+    assert [right.params[n]["psi0"] for n in sc.JOINTS[:4]] == [4.25, 3.5, 4.0, 5.75]
+    # a joint creeping at 7 ticks/s (the base while a picture is drawn) gets its whole
+    # friction term from the sharpened arm, a third of it at the fit's scale
+    def side(comp):
+        st = sc.Stream(comp)
+        q = np.zeros(6)
+        for k in range(14):
+            qq = q.copy()
+            qq[0] += comp.signs[0] * k * 7.0 / 40.0 / sc.K
+            st.step(qq, k / 40.0)
+        return float(st._dir[0])
+
+    assert side(right) > 0.97 and abs(side(left) - np.tanh(7.0 / 20.0)) < 0.02

@@ -5,8 +5,8 @@
 # sha256 of everything after that line to the sha256 of the source file.
 #
 #   source   tools/servo_compensation.py of https://github.com/hafnium49/so101-nmpc-control
-#   commit   e237f0796bc081bbcb897baa3108d8e6906679a0
-#   sha256   6dfa708126a69ed8b989e2044e93d8048fdc3345d175ca1521333d0879ba723c
+#   commit   983bf8a37622a9705abe1602e08f4745bfee1d0b
+#   sha256   2e102b3a5b028411c3e3d990c042579e1e5df0c02b2a25d43892142d5e978ea6
 #
 # To update: replace everything below the line with the new source file, and change the commit
 # and sha256 here and the pin of the test.
@@ -70,12 +70,13 @@ SPEED_WINDOW_S = 1.0 / REFERENCE_RATE_HZ   # the speed is taken over the steps o
 HISTORY = 8                            # requests kept for the speed
 LEAD_SLEW_TICKS_S = LEAD_SLEW_TICKS * REFERENCE_RATE_HZ   # 60 ticks/s: the lead's fastest change (a config may give less)
 FRICTION_FLIP_S_MAX = 2.0              # a config's friction_flip_s lies in 0 .. this (0: the side flips at once, as before)
+FRICTION_V0_MIN = 1.0                  # an arm's friction_v0_ticks_s lies in this .. V0 (version 9: sharper, never softer)
 
 
 class Compensator:
     def __init__(self, params: dict[str, dict], signs: Sequence[float], offsets: Sequence[float],
                  gravity: Callable[[Sequence[float]], np.ndarray], max_ticks: float = MAX_TICKS,
-                 lead_slew_ticks_s: float = LEAD_SLEW_TICKS_S, friction_flip_s: float = 0.0):
+                 lead_slew_ticks_s: float = LEAD_SLEW_TICKS_S, friction_flip_s: float = 0.0, friction_v0: float = V0):
         """params: per joint name {"kp" N m/rad, "lag_s", "psi0" ticks, "psic" ticks/(N m), "bias_ticks"}."""
         self.params = {n: {k: float(v) for k, v in params[n].items()} for n in JOINTS}
         self.signs, self.offsets = [float(v) for v in signs], [float(v) for v in offsets]
@@ -88,6 +89,11 @@ class Compensator:
             if isinstance(v, bool) or not isinstance(v, (int, float)) or not lo < v <= hi:
                 raise ValueError(f"{name} must be a number in ({max(lo, 0.0)}, {hi}]" + (" or 0" if name == "friction_flip_s" else "") + f", got {v!r}")
         self.lead_slew_ticks_s, self.friction_flip_s = float(lead_slew_ticks_s), max(0.0, float(friction_flip_s))
+        # version 9: the speed at which the friction side is (nearly) whole, tanh(v / friction_v0). The fit's V0 suits
+        # the bench's fast paths; an arm refitted at drawing speed may give less (its dead band is whole at any speed)
+        if isinstance(friction_v0, bool) or not isinstance(friction_v0, (int, float)) or not FRICTION_V0_MIN <= friction_v0 <= V0:
+            raise ValueError(f"friction_v0 must be a number in [{FRICTION_V0_MIN}, {V0}], got {friction_v0!r}")
+        self.friction_v0 = float(friction_v0)
         col = lambda k: np.array([self.params[n][k] for n in JOINTS])
         self._kp, self._lag, self._psi0, self._psic, self._bias = col("kp"), col("lag_s"), col("psi0"), col("psic"), col("bias_ticks")
         self._s = np.array(self.signs[:5])
@@ -128,7 +134,8 @@ class Compensator:
         if not isinstance(slew, dict) or set(slew) - {"lead_ticks_s", "friction_flip_s", "note"}:
             raise ValueError(f"{path}: 'slew' takes lead_ticks_s and friction_flip_s, got {slew!r}")
         return cls(a["params"], a["signs"], a["offsets"], GravityChain(cfg["chain"]), cfg.get("max_ticks", MAX_TICKS),
-                   lead_slew_ticks_s=slew.get("lead_ticks_s", LEAD_SLEW_TICKS_S), friction_flip_s=slew.get("friction_flip_s", 0.0))
+                   lead_slew_ticks_s=slew.get("lead_ticks_s", LEAD_SLEW_TICKS_S), friction_flip_s=slew.get("friction_flip_s", 0.0),
+                   friction_v0=a.get("friction_v0_ticks_s", V0))
 
     def error_ticks(self, q_rad: Sequence[float], v_ticks_s, direction, terms: Sequence[str] = TERMS) -> np.ndarray:
         """The model's predicted achieved - commanded for the five arm joints at request q (rad, six values),
@@ -312,7 +319,15 @@ class Stream:
     the compensation came out in 18 pieces of ink against 11 without (2026-11-26, read 2026-11-30). A compensator may
     now carry (from its config's "slew") lead_slew_ticks_s, the lead's fastest change (at most 60 ticks/s, the default),
     and friction_flip_s, the time the friction side takes for a whole flip (0, the default: at once). Without them
-    this is version 7."""
+    this is version 7.
+
+    Version 9 (2026-11-30): the friction side at drawing speed. The side was tanh(v / 20 ticks/s), the scale of the
+    bench fit (paths at about 200 ticks/s). While a picture is drawn the joints move at 7 to 45 ticks/s, where that
+    gives a third to nine tenths of the friction term, although a servo's dead band is as wide at 7 ticks/s as at 70:
+    in the air the right arm's base and shoulder lift were corrected by half and the pen's height changed 3 mm at
+    every turn, with the compensation as without (results/claude_draw_2026-11-30, corner_response.py, play_fit.py).
+    An arm of a config may now carry friction_v0_ticks_s (1 .. 20; the default 20 is version 8 exactly), given
+    together with lag and friction values fitted at that speed."""
 
     def __init__(self, comp: Compensator, terms: Sequence[str] = TERMS):
         self.comp, self.terms = comp, tuple(terms)
@@ -346,7 +361,7 @@ class Stream:
             if self.comp.friction_flip_s > 0:
                 dir_step = 2.0 * dt / self.comp.friction_flip_s
         moving = np.abs(v) >= REST_TICKS_S
-        self._dir_want = np.where(moving, np.tanh(v / V0), self._dir_want)
+        self._dir_want = np.where(moving, np.tanh(v / self.comp.friction_v0), self._dir_want)
         self._dir = self._dir + np.clip(self._dir_want - self._dir, -dir_step, dir_step)
         step_ticks = self.comp._s * K * (q[:5] - self._q[:5]) if self._q is not None else np.zeros(5)
         self._q, self._t = q, float(t)
