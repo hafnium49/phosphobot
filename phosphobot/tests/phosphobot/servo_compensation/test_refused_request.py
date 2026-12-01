@@ -29,7 +29,7 @@ from .conftest import (
     write,
 )
 
-STREAM_STATE = ("_q", "_t", "_dir", "_intervals", "_lead", "pending")
+STREAM_STATE = ("_q", "_t", "_dir", "_intervals", "_lead", "pending", "_hist", "_dir_want")
 
 
 def live(timers):

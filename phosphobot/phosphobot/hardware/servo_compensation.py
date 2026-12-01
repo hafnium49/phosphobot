@@ -5,8 +5,8 @@
 # sha256 of everything after that line to the sha256 of the source file.
 #
 #   source   tools/servo_compensation.py of https://github.com/hafnium49/so101-nmpc-control
-#   commit   cfaa8cc3fa5909df0248a03f85175d43df66f6c4
-#   sha256   c90036bd1087b6977a4e0f23c7aad64e7489fbbc84703a37a25cf97abf940ec5
+#   commit   983bf8a37622a9705abe1602e08f4745bfee1d0b
+#   sha256   2e102b3a5b028411c3e3d990c042579e1e5df0c02b2a25d43892142d5e978ea6
 #
 # To update: replace everything below the line with the new source file, and change the commit
 # and sha256 here and the pin of the test.
@@ -64,11 +64,19 @@ REST_TICKS_S = 1.0                     # below this commanded speed the joint is
 INTERVALS = 5                          # the speed is the step over the median of this many last intervals between requests
 REST_AFTER_S = 0.05                    # a read this long after the last command finds the stream stopped (bench driver)
 LEAD_SLEW_TICKS = 4.0                  # the lead (lag x speed) moves toward its value by at most this much a request
+#                                        (at REFERENCE_RATE_HZ; at a faster rate in proportion to the interval: version 7)
+REFERENCE_RATE_HZ = 15.0               # the request rate of the bench, where the model and version 5 were validated
+SPEED_WINDOW_S = 1.0 / REFERENCE_RATE_HZ   # the speed is taken over the steps of about this long (one step at 15 Hz)
+HISTORY = 8                            # requests kept for the speed
+LEAD_SLEW_TICKS_S = LEAD_SLEW_TICKS * REFERENCE_RATE_HZ   # 60 ticks/s: the lead's fastest change (a config may give less)
+FRICTION_FLIP_S_MAX = 2.0              # a config's friction_flip_s lies in 0 .. this (0: the side flips at once, as before)
+FRICTION_V0_MIN = 1.0                  # an arm's friction_v0_ticks_s lies in this .. V0 (version 9: sharper, never softer)
 
 
 class Compensator:
     def __init__(self, params: dict[str, dict], signs: Sequence[float], offsets: Sequence[float],
-                 gravity: Callable[[Sequence[float]], np.ndarray], max_ticks: float = MAX_TICKS):
+                 gravity: Callable[[Sequence[float]], np.ndarray], max_ticks: float = MAX_TICKS,
+                 lead_slew_ticks_s: float = LEAD_SLEW_TICKS_S, friction_flip_s: float = 0.0, friction_v0: float = V0):
         """params: per joint name {"kp" N m/rad, "lag_s", "psi0" ticks, "psic" ticks/(N m), "bias_ticks"}."""
         self.params = {n: {k: float(v) for k, v in params[n].items()} for n in JOINTS}
         self.signs, self.offsets = [float(v) for v in signs], [float(v) for v in offsets]
@@ -76,6 +84,16 @@ class Compensator:
         if isinstance(max_ticks, bool) or not isinstance(max_ticks, (int, float)) or not 0 < max_ticks <= MAX_TICKS:
             raise ValueError(f"max_ticks must be a number in (0, {MAX_TICKS}], got {max_ticks!r}")
         self.gravity, self.max_ticks = gravity, float(max_ticks)
+        # version 8: how gently the speed-dependent corrections change (a caller or a file may slow them, never speed them)
+        for name, v, lo, hi in (("lead_slew_ticks_s", lead_slew_ticks_s, 0.0, LEAD_SLEW_TICKS_S), ("friction_flip_s", friction_flip_s, -1e-12, FRICTION_FLIP_S_MAX)):
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not lo < v <= hi:
+                raise ValueError(f"{name} must be a number in ({max(lo, 0.0)}, {hi}]" + (" or 0" if name == "friction_flip_s" else "") + f", got {v!r}")
+        self.lead_slew_ticks_s, self.friction_flip_s = float(lead_slew_ticks_s), max(0.0, float(friction_flip_s))
+        # version 9: the speed at which the friction side is (nearly) whole, tanh(v / friction_v0). The fit's V0 suits
+        # the bench's fast paths; an arm refitted at drawing speed may give less (its dead band is whole at any speed)
+        if isinstance(friction_v0, bool) or not isinstance(friction_v0, (int, float)) or not FRICTION_V0_MIN <= friction_v0 <= V0:
+            raise ValueError(f"friction_v0 must be a number in [{FRICTION_V0_MIN}, {V0}], got {friction_v0!r}")
+        self.friction_v0 = float(friction_v0)
         col = lambda k: np.array([self.params[n][k] for n in JOINTS])
         self._kp, self._lag, self._psi0, self._psic, self._bias = col("kp"), col("lag_s"), col("psi0"), col("psic"), col("bias_ticks")
         self._s = np.array(self.signs[:5])
@@ -112,7 +130,12 @@ class Compensator:
         a = cfg["arms"][serial]
         if a.get("validation_passed") is not True:
             raise ValueError(f"{path}: the model's validation did not pass for arm {serial}; it is not used")
-        return cls(a["params"], a["signs"], a["offsets"], GravityChain(cfg["chain"]), cfg.get("max_ticks", MAX_TICKS))
+        slew = cfg.get("slew") or {}
+        if not isinstance(slew, dict) or set(slew) - {"lead_ticks_s", "friction_flip_s", "note"}:
+            raise ValueError(f"{path}: 'slew' takes lead_ticks_s and friction_flip_s, got {slew!r}")
+        return cls(a["params"], a["signs"], a["offsets"], GravityChain(cfg["chain"]), cfg.get("max_ticks", MAX_TICKS),
+                   lead_slew_ticks_s=slew.get("lead_ticks_s", LEAD_SLEW_TICKS_S), friction_flip_s=slew.get("friction_flip_s", 0.0),
+                   friction_v0=a.get("friction_v0_ticks_s", V0))
 
     def error_ticks(self, q_rad: Sequence[float], v_ticks_s, direction, terms: Sequence[str] = TERMS) -> np.ndarray:
         """The model's predicted achieved - commanded for the five arm joints at request q (rad, six values),
@@ -279,7 +302,32 @@ class Stream:
     Version 5 (2026-11-25): (1) the lead, lag x speed, moves toward its value by at most LEAD_SLEW_TICKS a request: a
     jump of the commanded speed no longer becomes a jump of the command (the elbow rang for two seconds in block 23).
     (2) On a final request, a joint whose previous command already lay past that request (its lead was larger than
-    the last step) gets no friction side: it runs on and comes to rest from either side."""
+    the last step) gets no friction side: it runs on and comes to rest from either side.
+
+    Version 7 (2026-11-30): the rate of the requests no longer changes what the compensation does. Callers now stream
+    40 requests a second (the arm shook at the write rate at 11-15). Version 5 took the speed from ONE step and let the
+    lead move 4 ticks a REQUEST: at 40 Hz each step is a third as large, its rounding and the bends of a joint path
+    weigh three times as much, and 4 ticks a request is 160 ticks a second -- on the rig the commands then jolted 2 to 5
+    times as much as the requests (results/claude_draw_2026-11-30, air3_*). Now (1) the speed is the step over the last
+    m requests, m the number of usual intervals in SPEED_WINDOW_S (1/15 s: one step at 15 Hz, three at 40 Hz), and
+    (2) the lead moves by at most LEAD_SLEW_TICKS x (usual interval x REFERENCE_RATE_HZ) a request, never more than
+    LEAD_SLEW_TICKS. At 15 requests a second and slower both are version 5's exactly.
+
+    Version 8 (2026-11-30): a joint that reverses is no longer kicked. At a turn of the path the lead changes sign and
+    the friction side flips; in version 7 that moved the command of the right elbow and wrist flex by 12-13 ticks
+    within 0.1 s at every corner of a drawn W, the pen's height dipped about 2 mm after each, and the cat drawn with
+    the compensation came out in 18 pieces of ink against 11 without (2026-11-26, read 2026-11-30). A compensator may
+    now carry (from its config's "slew") lead_slew_ticks_s, the lead's fastest change (at most 60 ticks/s, the default),
+    and friction_flip_s, the time the friction side takes for a whole flip (0, the default: at once). Without them
+    this is version 7.
+
+    Version 9 (2026-11-30): the friction side at drawing speed. The side was tanh(v / 20 ticks/s), the scale of the
+    bench fit (paths at about 200 ticks/s). While a picture is drawn the joints move at 7 to 45 ticks/s, where that
+    gives a third to nine tenths of the friction term, although a servo's dead band is as wide at 7 ticks/s as at 70:
+    in the air the right arm's base and shoulder lift were corrected by half and the pen's height changed 3 mm at
+    every turn, with the compensation as without (results/claude_draw_2026-11-30, corner_response.py, play_fit.py).
+    An arm of a config may now carry friction_v0_ticks_s (1 .. 20; the default 20 is version 8 exactly), given
+    together with lag and friction values fitted at that speed."""
 
     def __init__(self, comp: Compensator, terms: Sequence[str] = TERMS):
         self.comp, self.terms = comp, tuple(terms)
@@ -291,31 +339,44 @@ class Stream:
         self._dir = np.zeros(5)
         self._intervals: list[float] = []
         self._lead = np.zeros(5)         # the lead in the last command, ticks (lag x speed, rate-limited)
+        self._hist: list[np.ndarray] = []   # the last requests since a break (version 7: the speed spans several)
+        self._dir_want = np.zeros(5)     # the side the friction term is moving to (version 8: _dir follows it gently)
         self.pending = False             # True while the last command carries a speed term that rest() must take back
 
     def step(self, q_rad: Sequence[float], t: float, final: bool = False) -> list[float]:
         q = np.asarray(q_rad, float)
         v = np.zeros(5)
+        slew = LEAD_SLEW_TICKS
+        dir_step = np.inf
         if self._q is not None:
             gap = float(t) - self._t
             if gap <= MAX_DT_S:
                 self._intervals = (self._intervals + [max(MIN_DT_S, gap)])[-INTERVALS:]
+            else:
+                self._hist = self._hist[-1:]                    # a break: the speed spans the last step only
             dt = float(np.median(self._intervals)) if self._intervals else MAX_DT_S
-            v = self.comp._s * K * (q[:5] - self._q[:5]) / dt
+            m = min(max(1, int(round(SPEED_WINDOW_S / dt))), len(self._hist))
+            v = self.comp._s * K * (q[:5] - self._hist[-m][:5]) / (m * dt)
+            slew = min(LEAD_SLEW_TICKS, self.comp.lead_slew_ticks_s * dt)
+            if self.comp.friction_flip_s > 0:
+                dir_step = 2.0 * dt / self.comp.friction_flip_s
         moving = np.abs(v) >= REST_TICKS_S
-        self._dir = np.where(moving, np.tanh(v / V0), self._dir)
+        self._dir_want = np.where(moving, np.tanh(v / self.comp.friction_v0), self._dir_want)
+        self._dir = self._dir + np.clip(self._dir_want - self._dir, -dir_step, dir_step)
         step_ticks = self.comp._s * K * (q[:5] - self._q[:5]) if self._q is not None else np.zeros(5)
         self._q, self._t = q, float(t)
+        self._hist = (self._hist + [q])[-HISTORY:]
         lag = self.comp._lag
         if final:                                               # the move ends on this request: no lead past it
             past = (self._lead - step_ticks) * np.sign(self._lead) > 0     # the previous command lay past this request
             self._dir = np.where(past, 0.0, self._dir)
+            self._dir_want = np.where(past, 0.0, self._dir_want)
             v = np.zeros(5)
             moving = np.zeros(5, bool)
             self._lead = np.zeros(5)
         else:
             want = np.where(moving, lag * v, 0.0)
-            self._lead = self._lead + np.clip(want - self._lead, -LEAD_SLEW_TICKS, LEAD_SLEW_TICKS)
+            self._lead = self._lead + np.clip(want - self._lead, -slew, slew)
             v = np.where(lag > 0, self._lead / np.where(lag > 0, lag, 1.0), 0.0)     # the speed that gives this lead
         self.pending = bool(np.any(np.abs(self._lead) > 1e-9)) and "lag" in self.terms
         return self.comp.command(q_rad, v, self._dir, self.terms)
@@ -328,6 +389,7 @@ class Stream:
             return None
         self.pending = False
         self._dir = np.zeros(5)
+        self._dir_want = np.zeros(5)
         self._lead = np.zeros(5)
         return self.comp.command(list(self._q), np.zeros(5), self._dir, self.terms)
 
